@@ -1,4 +1,5 @@
 import defaultRules from "./rules.json";
+import { LANDING_HTML } from "./landingHtml";
 
 export interface Env {
   ALLDOWN_RULES: KVNamespace;
@@ -31,14 +32,43 @@ export default {
       return new Response(null, { headers: CORS_HEADERS });
     }
 
+    // Landing page (Web3 Showcase)
+    if (url.pathname === "/") {
+      return new Response(LANDING_HTML, {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          ...CORS_HEADERS,
+        },
+      });
+    }
+
+    // Static assets proxy (Logo, Screenshots, etc.)
+    if (url.pathname.startsWith("/assets/")) {
+      const assetFile = url.pathname.replace("/assets/", "");
+      const ghRawUrl = `https://raw.githubusercontent.com/vugy0212/Alldown/main/landing-page/assets/${assetFile}`;
+      const assetResp = await fetch(ghRawUrl);
+      if (assetResp.ok) {
+        const contentType = assetFile.endsWith(".png") ? "image/png" :
+                            assetFile.endsWith(".jpg") || assetFile.endsWith(".jpeg") ? "image/jpeg" :
+                            assetFile.endsWith(".webp") ? "image/webp" : "application/octet-stream";
+        return new Response(assetResp.body, {
+          headers: {
+            "Content-Type": contentType,
+            "Cache-Control": "public, max-age=86400",
+            ...CORS_HEADERS,
+          },
+        });
+      }
+    }
+
     // Health check & welcome
-    if (url.pathname === "/" || url.pathname === "/health") {
+    if (url.pathname === "/health") {
       return jsonResponse({
         service: "AllDown Dynamic Link Resolver (DLR)",
         status: "healthy",
         version: defaultRules.version,
         time: new Date().toISOString(),
-        endpoints: ["GET /api/rules", "POST /api/resolve"],
+        endpoints: ["GET /", "GET /health", "GET /api/rules", "POST /api/resolve"],
       });
     }
 
