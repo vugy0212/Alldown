@@ -1513,7 +1513,7 @@
         <!-- Discreet Visitor Counter -->
         <div class="visitor-badge" title="Unique visitors to this page">
           <span class="pulse-green"></span>
-          <span id="visitorCountDisplay">1,428</span>
+          <span id="visitorCountDisplay">--</span>
           <span data-i18n="visitor_label">Visitors</span>
         </div>
 
@@ -2068,35 +2068,41 @@
     setLanguage(initialLang);
 
     // -------------------------------------------------------------
-    // 2. Discreet Privacy-Friendly Visitor Counter
+    // 2. Real Cloudflare KV Visitor Counter (Zero Fake Seeds)
     // -------------------------------------------------------------
     async function initVisitorCounter() {
       const display = document.getElementById('visitorCountDisplay');
-      const baseSeed = 1428;
-      let count = parseInt(localStorage.getItem('alldown_local_visits') || baseSeed, 10);
-      
-      // Increment session visit
-      if (!sessionStorage.getItem('alldown_visited_session')) {
-        count += 1;
-        sessionStorage.setItem('alldown_visited_session', '1');
-        localStorage.setItem('alldown_local_visits', count.toString());
+      let cachedCount = parseInt(localStorage.getItem('alldown_real_visits') || '0', 10);
+      if (cachedCount > 0) {
+        display.textContent = cachedCount.toLocaleString();
       }
-      display.textContent = count.toLocaleString();
 
-      // Try background live increment via free public counter API
+      const isNewSession = !sessionStorage.getItem('alldown_session_tracked');
+      const incParam = isNewSession ? '?inc=1' : '';
+
       try {
-        const res = await fetch('https://api.counterapi.dev/v1/alldown_app_landing/visits/up', { method: 'GET' });
+        const res = await fetch(`https://alldown-dlr.vugy0212.workers.dev/api/visits${incParam}`);
         if (res.ok) {
           const data = await res.json();
-          if (data && data.count) {
-            const liveCount = baseSeed + data.count;
-            display.textContent = liveCount.toLocaleString();
-            localStorage.setItem('alldown_local_visits', liveCount.toString());
+          if (data && typeof data.count === 'number') {
+            display.textContent = data.count.toLocaleString();
+            localStorage.setItem('alldown_real_visits', data.count.toString());
+            if (isNewSession) {
+              sessionStorage.setItem('alldown_session_tracked', '1');
+            }
+            return;
           }
         }
       } catch (_) {
-        // Quiet fallback to persistent local seed
+        // Fallback to local session increment if worker is unreachable
       }
+
+      if (isNewSession) {
+        cachedCount = Math.max(1, cachedCount + 1);
+        sessionStorage.setItem('alldown_session_tracked', '1');
+        localStorage.setItem('alldown_real_visits', cachedCount.toString());
+      }
+      display.textContent = (cachedCount || 1).toLocaleString();
     }
     initVisitorCounter();
 

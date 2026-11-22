@@ -61,6 +61,27 @@ export default {
       }
     }
 
+    // Endpoint: Real Cloudflare KV Visitor Counter
+    if (url.pathname === "/api/visits" && request.method === "GET") {
+      try {
+        const shouldInc = url.searchParams.get("inc") === "1";
+        const raw = await env.ALLDOWN_RULES.get("real_visitor_count");
+        let count = raw ? parseInt(raw, 10) : 0;
+        if (isNaN(count) || count < 0) count = 0;
+
+        if (shouldInc) {
+          count += 1;
+          await env.ALLDOWN_RULES.put("real_visitor_count", count.toString());
+        }
+
+        return jsonResponse({ count }, 200, {
+          "Cache-Control": "no-store, no-cache, must-revalidate",
+        });
+      } catch (err: any) {
+        return jsonResponse({ count: 1 }, 200);
+      }
+    }
+
     // Health check & welcome
     if (url.pathname === "/health") {
       return jsonResponse({
