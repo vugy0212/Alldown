@@ -1,7 +1,10 @@
+import 'dart:io';
 import 'package:flutter/services.dart';
+import 'desktop_ffmpeg_service.dart';
 
 class VideoEditorService {
   static const MethodChannel _channel = MethodChannel('com.alldown.app/downloader');
+  static bool get _isDesktop => Platform.isWindows || Platform.isLinux || Platform.isMacOS;
 
   /// High-speed lossless or re-encoded video trimming
   static Future<bool> trimVideo({
@@ -10,6 +13,14 @@ class VideoEditorService {
     required int startMs,
     required int endMs,
   }) async {
+    if (_isDesktop) {
+      return DesktopFfmpegService.trimVideo(
+        inputPath: inputPath,
+        outputPath: outputPath,
+        startMs: startMs,
+        endMs: endMs,
+      );
+    }
     try {
       final res = await _channel.invokeMethod<bool>('trimVideo', {
         'inputPath': inputPath,
@@ -37,6 +48,15 @@ class VideoEditorService {
     double panX = 0.0,
     double panY = 0.0,
   }) async {
+    if (_isDesktop) {
+      return DesktopFfmpegService.cropVideo(
+        inputPath: inputPath,
+        outputPath: outputPath,
+        startMs: startMs,
+        endMs: endMs,
+        cropRatio: cropRatio,
+      );
+    }
     try {
       final res = await _channel.invokeMethod<bool>('cropVideo', {
         'inputPath': inputPath,
@@ -67,6 +87,16 @@ class VideoEditorService {
     int fps = 10,
     int maxWidth = 420,
   }) async {
+    if (_isDesktop) {
+      return DesktopFfmpegService.createGif(
+        inputPath: inputPath,
+        outputPath: outputPath,
+        startMs: startMs,
+        endMs: endMs,
+        fps: fps,
+        maxWidth: maxWidth,
+      );
+    }
     try {
       final res = await _channel.invokeMethod<bool>('createGif', {
         'inputPath': inputPath,
@@ -93,6 +123,14 @@ class VideoEditorService {
     required int startMs,
     required int endMs,
   }) async {
+    if (_isDesktop) {
+      return DesktopFfmpegService.extractAudio(
+        inputPath: inputPath,
+        outputPath: outputPath,
+        startMs: startMs,
+        endMs: endMs,
+      );
+    }
     try {
       final res = await _channel.invokeMethod<bool>('extractAudio', {
         'inputPath': inputPath,
@@ -112,6 +150,13 @@ class VideoEditorService {
     required String audioPath,
     required String outputPath,
   }) async {
+    if (_isDesktop) {
+      return DesktopFfmpegService.muxVideoAndAudio(
+        videoPath: videoPath,
+        audioPath: audioPath,
+        outputPath: outputPath,
+      );
+    }
     try {
       final res = await _channel.invokeMethod<bool>('muxVideoAndAudio', {
         'videoPath': videoPath,

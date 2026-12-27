@@ -186,15 +186,19 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
           }
           isCustom = true;
         } catch (_) {
-          final appDocDir = await getApplicationDocumentsDirectory();
-          targetDir = Directory('${appDocDir.path}/AllDown/$subFolder');
+          final baseDir = (Platform.isWindows || Platform.isLinux || Platform.isMacOS)
+              ? (await getDownloadsDirectory() ?? await getApplicationDocumentsDirectory())
+              : await getApplicationDocumentsDirectory();
+          targetDir = Directory('${baseDir.path}/AllDown/$subFolder');
           if (!targetDir.existsSync()) {
             targetDir.createSync(recursive: true);
           }
         }
       } else {
-        final appDocDir = await getApplicationDocumentsDirectory();
-        targetDir = Directory('${appDocDir.path}/AllDown/$subFolder');
+        final baseDir = (Platform.isWindows || Platform.isLinux || Platform.isMacOS)
+            ? (await getDownloadsDirectory() ?? await getApplicationDocumentsDirectory())
+            : await getApplicationDocumentsDirectory();
+        targetDir = Directory('${baseDir.path}/AllDown/$subFolder');
         if (!targetDir.existsSync()) {
           targetDir.createSync(recursive: true);
         }

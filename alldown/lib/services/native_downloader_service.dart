@@ -1,11 +1,14 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 
 class NativeDownloaderService {
   static final NativeDownloaderService _instance = NativeDownloaderService._internal();
   factory NativeDownloaderService() => _instance;
 
   static const MethodChannel _channel = MethodChannel('com.alldown.app/downloader');
+  static bool get _isDesktop => Platform.isWindows || Platform.isLinux || Platform.isMacOS;
 
   final StreamController<String> _sharedUrlController = StreamController<String>.broadcast();
   Stream<String> get onUrlShared => _sharedUrlController.stream;
@@ -63,6 +66,7 @@ class NativeDownloaderService {
 
   /// Checks if the app was launched by tapping "Share" in YouTube/TikTok/etc.
   Future<String?> getInitialSharedUrl() async {
+    if (_isDesktop) return null;
     try {
       final url = await _channel.invokeMethod<String>('getSharedUrl');
       return url;
@@ -75,6 +79,7 @@ class NativeDownloaderService {
 
   /// Starts the Android Foreground Service with ongoing notification
   Future<void> startForegroundService({required String title}) async {
+    if (_isDesktop) return;
     try {
       await _channel.invokeMethod('startForegroundService', {'title': title});
     } catch (_) {}
@@ -87,6 +92,7 @@ class NativeDownloaderService {
     required String speed,
     required String eta,
   }) async {
+    if (_isDesktop) return;
     try {
       await _channel.invokeMethod('updateNotificationProgress', {
         'title': title,
@@ -99,6 +105,7 @@ class NativeDownloaderService {
 
   /// Stops foreground service when all tasks complete
   Future<void> stopForegroundService() async {
+    if (_isDesktop) return;
     try {
       await _channel.invokeMethod('stopForegroundService');
     } catch (_) {}
@@ -243,6 +250,18 @@ class NativeDownloaderService {
 
   /// Opens a video/audio file with external player intent
   Future<void> openFile(String path) async {
+    if (_isDesktop) {
+      try {
+        if (Platform.isWindows) {
+          await Process.run('cmd', ['/c', 'start', '', path]);
+        } else if (Platform.isMacOS) {
+          await Process.run('open', [path]);
+        } else {
+          await Process.run('xdg-open', [path]);
+        }
+      } catch (_) {}
+      return;
+    }
     try {
       await _channel.invokeMethod('openFile', {'path': path});
     } catch (_) {}
@@ -250,6 +269,18 @@ class NativeDownloaderService {
 
   /// Opens target download folder
   Future<void> openFolder(String path) async {
+    if (_isDesktop) {
+      try {
+        if (Platform.isWindows) {
+          await Process.run('explorer', [path.replaceAll('/', '\\')]);
+        } else if (Platform.isMacOS) {
+          await Process.run('open', [path]);
+        } else {
+          await Process.run('xdg-open', [path]);
+        }
+      } catch (_) {}
+      return;
+    }
     try {
       await _channel.invokeMethod('openFolder', {'path': path});
     } catch (_) {}
@@ -270,6 +301,14 @@ class NativeDownloaderService {
     required String url,
     Map<String, String>? headers,
   }) async {
+    if (_isDesktop) {
+      try {
+        final res = await http.get(Uri.parse(url), headers: headers).timeout(const Duration(seconds: 15));
+        return {'statusCode': res.statusCode, 'body': res.body};
+      } catch (_) {
+        return null;
+      }
+    }
     try {
       final res = await _channel.invokeMethod<dynamic>('nativeHttpGet', {
         'url': url,

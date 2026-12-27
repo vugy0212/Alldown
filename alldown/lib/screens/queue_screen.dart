@@ -295,6 +295,34 @@ class _QueueScreenState extends ConsumerState<QueueScreen> {
                       ],
                     ),
                   )
+                else if (MediaQuery.sizeOf(context).width > 800)
+                  GridView.builder(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: MediaQuery.sizeOf(context).width > 1250 ? 3 : 2,
+                      crossAxisSpacing: 14,
+                      mainAxisSpacing: 14,
+                      mainAxisExtent: 196,
+                    ),
+                    itemCount: displayedTasks.length,
+                    itemBuilder: (context, index) {
+                      final task = displayedTasks[index];
+                      return QueueTaskCard(
+                        task: task,
+                        onPauseResume: () {
+                          if (task.status == DownloadStatus.paused) {
+                            queueNotifier.resumeTask(task.id);
+                          } else {
+                            queueNotifier.pauseTask(task.id);
+                          }
+                        },
+                        onCancel: () => queueNotifier.cancelTask(task.id),
+                        onBoost: () => queueNotifier.boostPriority(task.id),
+                        onStartNow: () => queueNotifier.startTaskNow(task.id),
+                      );
+                    },
+                  )
                 else
                   ListView.separated(
                     shrinkWrap: true,

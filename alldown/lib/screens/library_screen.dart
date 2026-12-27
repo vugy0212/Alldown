@@ -776,10 +776,12 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
               GridView.builder(
                 shrinkWrap: true,
                 physics: const NeverScrollableScrollPhysics(),
-                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 2,
-                  crossAxisSpacing: 10,
-                  mainAxisSpacing: 10,
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: MediaQuery.sizeOf(context).width > 1280
+                      ? 4
+                      : (MediaQuery.sizeOf(context).width > 800 ? 3 : 2),
+                  crossAxisSpacing: 12,
+                  mainAxisSpacing: 12,
                   childAspectRatio: 0.88,
                 ),
                 itemCount: items.length,
@@ -788,6 +790,31 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                   return LibraryItemCard(
                     item: item,
                     isGrid: true,
+                    isSelectionMode: _isSelectionMode,
+                    isSelected: _selectedItemIds.contains(item.id),
+                    onToggleSelect: () => _toggleSelectItem(item.id),
+                    onPlay: () => _onPlayItem(item, items),
+                    onDelete: () => _onDeleteItem(item),
+                    onToggleFavorite: () => libraryNotifier.toggleFavorite(item.id),
+                  );
+                },
+              )
+            else if (MediaQuery.sizeOf(context).width > 800)
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: MediaQuery.sizeOf(context).width > 1250 ? 3 : 2,
+                  crossAxisSpacing: 12,
+                  mainAxisSpacing: 12,
+                  mainAxisExtent: 104,
+                ),
+                itemCount: items.length,
+                itemBuilder: (context, index) {
+                  final item = items[index];
+                  return LibraryItemCard(
+                    item: item,
+                    isGrid: false,
                     isSelectionMode: _isSelectionMode,
                     isSelected: _selectedItemIds.contains(item.id),
                     onToggleSelect: () => _toggleSelectItem(item.id),
