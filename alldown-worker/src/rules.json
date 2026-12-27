@@ -93,6 +93,23 @@
         "instagram\\.com\\/(?:[^\\/]+\\/)?(?:p|reel|reels|tv)\\/([a-zA-Z0-9_-]+)",
         "instagr\\.am\\/(?:p|reel)\\/([a-zA-Z0-9_-]+)"
       ]
+    },
+    "reddit": {
+      "name": "Reddit",
+      "enabled": true,
+      "patterns": [
+        "reddit\\.com\\/r\\/[^\\/]+\\/comments\\/([a-zA-Z0-9]+)",
+        "reddit\\.com\\/r\\/[^\\/]+\\/s\\/([a-zA-Z0-9]+)",
+        "redd\\.it\\/([a-zA-Z0-9]+)"
+      ]
+    },
+    "soundcloud": {
+      "name": "SoundCloud",
+      "enabled": true,
+      "patterns": [
+        "soundcloud\\.com\\/[\\w-]+\\/[\\w-]+",
+        "on\\.soundcloud\\.com\\/[a-zA-Z0-9]+"
+      ]
     }
   }
 }

@@ -9,6 +9,7 @@ import '../theme/app_colors.dart';
 import '../services/haptic_service.dart';
 import '../widgets/custom_header.dart';
 import '../widgets/mini_player_bar.dart';
+import '../widgets/share_quick_sheet.dart';
 import 'home_screen.dart';
 import 'queue_screen.dart';
 import 'library_screen.dart';
@@ -57,8 +58,19 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
   }
 
   void _handleSharedUrl(String url) {
-    setState(() => _currentIndex = 0);
     ref.read(quickDownloadProvider.notifier).setUrl(url);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      ShareQuickSheet.show(
+        context,
+        url,
+        onStarted: () {
+          if (mounted) {
+            setState(() => _currentIndex = 1);
+          }
+        },
+      );
+    });
   }
 
   @override

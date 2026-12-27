@@ -18,6 +18,7 @@ class NativeDownloaderService {
   void Function()? onMediaSkipPrevious;
   void Function(int posMs)? onMediaSeekTo;
   void Function()? onMediaStop;
+  void Function(String mediaId)? onMediaPlayId;
 
   NativeDownloaderService._internal() {
     _channel.setMethodCallHandler((call) async {
@@ -49,6 +50,12 @@ class NativeDownloaderService {
           break;
         case 'onMediaStop':
           onMediaStop?.call();
+          break;
+        case 'onMediaPlayId':
+          final id = call.arguments as String?;
+          if (id != null && id.isNotEmpty) {
+            onMediaPlayId?.call(id);
+          }
           break;
       }
     });

@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 import '../models/media_item.dart';
 import '../services/native_downloader_service.dart';
+import 'media_library_provider.dart';
 
 enum AudioRepeatMode {
   off,
@@ -158,16 +159,17 @@ class PlayerState {
 }
 
 final playerProvider = StateNotifierProvider<PlayerNotifier, PlayerState>((ref) {
-  return PlayerNotifier();
+  return PlayerNotifier(ref);
 });
 
 class PlayerNotifier extends StateNotifier<PlayerState> {
+  final Ref _ref;
   VideoPlayerController? _controller;
   bool _isAdvancing = false;
   Timer? _sleepTimer;
   DateTime? _lastNotificationUpdateTime;
 
-  PlayerNotifier() : super(const PlayerState()) {
+  PlayerNotifier(this._ref) : super(const PlayerState()) {
     _initNativeMediaCallbacks();
   }
 
@@ -186,6 +188,13 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
       }
     };
     native.onMediaStop = () => stopAndClose();
+    native.onMediaPlayId = (mediaId) {
+      final audioItems = _ref.read(mediaLibraryProvider).items.where((i) => i.isAudio).toList();
+      final idx = audioItems.indexWhere((i) => i.id == mediaId || i.localPath == mediaId);
+      if (idx != -1) {
+        playPlaylist(audioItems, initialIndex: idx);
+      }
+    };
   }
 
   List<int> _generateShuffleIndices(int length, int firstIndex) {

@@ -9,6 +9,7 @@ import android.os.Bundle
 import androidx.core.content.FileProvider
 import com.alldown.app.alldown.audio.AudioFxManager
 import com.alldown.app.alldown.audio.MediaSessionManager
+import com.alldown.app.alldown.service.AllDownMediaBrowserService
 import com.alldown.app.alldown.service.DownloadForegroundService
 import com.alldown.app.alldown.video.VideoEditorHelper
 import io.flutter.embedding.android.FlutterActivity
@@ -190,6 +191,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         methodChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).apply {
+            AllDownMediaBrowserService.channel = this
             setMethodCallHandler { call, result ->
                 when (call.method) {
                     "getSharedUrl" -> {
@@ -294,6 +296,27 @@ class MainActivity : FlutterActivity() {
                             }
                         } else {
                             result.error("INVALID_ARGS", "Missing paths", null)
+                        }
+                    }
+                    "muxVideoAndAudio" -> {
+                        val videoPath = call.argument<String>("videoPath")
+                        val audioPath = call.argument<String>("audioPath")
+                        val outputPath = call.argument<String>("outputPath")
+                        if (videoPath != null && audioPath != null && outputPath != null) {
+                            VideoEditorHelper.muxVideoAndAudio(
+                                context = applicationContext,
+                                videoPath = videoPath,
+                                audioPath = audioPath,
+                                outputPath = outputPath
+                            ) { success, error ->
+                                if (success) {
+                                    result.success(true)
+                                } else {
+                                    result.error("MUX_ERROR", error ?: "Failed to mux video and audio", null)
+                                }
+                            }
+                        } else {
+                            result.error("INVALID_ARGS", "Missing videoPath, audioPath or outputPath", null)
                         }
                     }
                     "cropVideo" -> {
@@ -558,6 +581,7 @@ class MainActivity : FlutterActivity() {
                         val hasNext = call.argument<Boolean>("hasNext") ?: false
                         val hasPrev = call.argument<Boolean>("hasPrev") ?: false
                         mediaSessionManager?.updatePlaybackState(title, artist, isPlaying, pos, dur, hasNext, hasPrev)
+                        AllDownMediaBrowserService.updatePlaybackState(title, artist, isPlaying, pos, dur)
                         result.success(true)
                     }
                     "stopMediaNotification" -> {

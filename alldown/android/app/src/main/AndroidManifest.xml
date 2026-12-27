@@ -59,6 +59,18 @@
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 
+        <!-- Android Auto MediaBrowserServiceCompat -->
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
+        <service
+            android:name=".service.AllDownMediaBrowserService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.media.browse.MediaBrowserService" />
+            </intent-filter>
+        </service>
+
         <!-- Secure FileProvider for opening downloaded media externally on Android 7.0+ -->
         <provider
             android:name="androidx.core.content.FileProvider"

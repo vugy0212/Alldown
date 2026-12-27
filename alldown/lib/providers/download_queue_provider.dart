@@ -12,6 +12,7 @@ import '../services/metadata_fetcher_service.dart';
 import '../services/native_downloader_service.dart';
 import '../services/remote_rules_service.dart';
 import '../services/storage_service.dart';
+import '../services/video_editor_service.dart';
 import 'settings_provider.dart';
 import 'media_library_provider.dart';
 
@@ -124,11 +125,15 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
     String url,
     AppSettings settings, {
     Map<String, String>? extraHeaders,
+    int? rangeStartBytes,
   }) {
     final req = http.Request('GET', Uri.parse(url));
     req.headers['User-Agent'] = settings.resolvedUserAgent;
     if (settings.cookiesActive && settings.cookiesHeader.isNotEmpty) {
       req.headers['Cookie'] = settings.cookiesHeader;
+    }
+    if (rangeStartBytes != null && rangeStartBytes > 0) {
+      req.headers['Range'] = 'bytes=$rangeStartBytes-';
     }
     if (extraHeaders != null) {
       req.headers.addAll(extraHeaders);
@@ -218,6 +223,12 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
       String realThumb = task.thumbnailUrl;
       String realPlatform = task.platform;
 
+      final partPath = '${targetDir.path}/.part_${task.id}.tmp';
+      final partFile = File(partPath);
+      final existingPartBytes = partFile.existsSync() ? partFile.lengthSync() : 0;
+      int resumeOffsetBytes = 0;
+      bool appendMode = false;
+
       if (ytId != null) {
         final yt = YoutubeExplode();
         job.yt = yt;
@@ -288,32 +299,89 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
           actualResolution = '${(streamInfo.bitrate.kiloBitsPerSecond).toStringAsFixed(0)} kbps';
           actualFormat = settings.audioCodec == AudioCodec.opus ? 'OPUS' : 'M4A';
           ext = actualFormat.toLowerCase();
-        } else if (manifest.muxed.isNotEmpty) {
-          // Select muxed stream matching user's chosen resolution & global maxResolution cap
-          final muxedList = manifest.muxed.toList()
-            ..sort((a, b) => a.bitrate.bitsPerSecond.compareTo(b.bitrate.bitsPerSecond));
+        } else {
+          // Check if user requested 4K or 1080p and adaptive videoOnly + audioOnly streams exist for muxing
           final targetRes = task.resolution.toLowerCase();
           final cap480 = settings.maxResolution == MaxResolution.res480p;
           final cap720 = settings.maxResolution == MaxResolution.res720p;
-          if (targetRes.contains('480') || cap480) {
-            final m480 = muxedList.where((s) => s.qualityLabel.contains('480') || s.qualityLabel.contains('360')).toList();
-            streamInfo = m480.isNotEmpty ? m480.last : muxedList.first;
-          } else if (targetRes.contains('720') || cap720) {
-            final m720 = muxedList.where((s) => s.qualityLabel.contains('720') || s.qualityLabel.contains('480')).toList();
-            streamInfo = m720.isNotEmpty ? m720.last : muxedList.last;
-          } else {
-            streamInfo = muxedList.last;
+          final wantsHighRes = !cap480 && !cap720 && (targetRes.contains('4k') || targetRes.contains('2160') || targetRes.contains('1080'));
+
+          if (wantsHighRes && manifest.videoOnly.isNotEmpty && manifest.audioOnly.isNotEmpty) {
+            final maxHeight = (targetRes.contains('4k') || targetRes.contains('2160')) ? 2160 : 1080;
+            final eligibleVideo = manifest.videoOnly
+                .where((v) => v.videoResolution.height <= maxHeight)
+                .toList()
+              ..sort((a, b) {
+                final hCmp = a.videoResolution.height.compareTo(b.videoResolution.height);
+                if (hCmp != 0) return hCmp;
+                // Prefer MP4 container for instant lossless MediaMuxer fast-path
+                final aMp4 = a.container.name.toLowerCase() == 'mp4' ? 1 : 0;
+                final bMp4 = b.container.name.toLowerCase() == 'mp4' ? 1 : 0;
+                if (aMp4 != bMp4) return aMp4.compareTo(bMp4);
+                return a.bitrate.bitsPerSecond.compareTo(b.bitrate.bitsPerSecond);
+              });
+
+            if (eligibleVideo.isNotEmpty && eligibleVideo.last.videoResolution.height > 720) {
+              final chosenVideo = eligibleVideo.last;
+              final mp4Audio = manifest.audioOnly
+                  .where((a) => a.container.name.toLowerCase() == 'mp4')
+                  .toList()
+                ..sort((a, b) => a.bitrate.bitsPerSecond.compareTo(b.bitrate.bitsPerSecond));
+              final chosenAudio = mp4Audio.isNotEmpty
+                  ? mp4Audio.last
+                  : manifest.audioOnly.withHighestBitrate();
+
+              actualResolution = chosenVideo.qualityLabel;
+              actualFormat = 'MP4';
+
+              await _downloadDualStreamsAndMux(
+                job: job,
+                task: task,
+                videoStream: yt.videos.streamsClient.get(chosenVideo),
+                videoBytes: chosenVideo.size.totalBytes,
+                videoExt: chosenVideo.container.name.toLowerCase(),
+                audioStream: yt.videos.streamsClient.get(chosenAudio),
+                audioBytes: chosenAudio.size.totalBytes,
+                audioExt: chosenAudio.container.name.toLowerCase(),
+                targetDir: targetDir,
+                isCustom: isCustom,
+                subFolder: subFolder,
+                settings: settings,
+                realTitle: realTitle,
+                realChannel: realChannel,
+                realThumb: realThumb,
+                realDuration: realDuration,
+                actualResolution: actualResolution,
+                realPlatform: 'YouTube',
+              );
+              return;
+            }
           }
-          actualResolution = '${task.resolution} (${streamInfo.qualityLabel})';
-          actualFormat = settings.autoRemuxToMp4 ? 'MP4' : settings.videoContainer.toUpperCase();
-          ext = actualFormat.toLowerCase();
-        } else if (manifest.videoOnly.isNotEmpty) {
-          streamInfo = manifest.videoOnly.withHighestBitrate();
-          actualResolution = streamInfo.qualityLabel;
-          actualFormat = settings.autoRemuxToMp4 ? 'MP4' : settings.videoContainer.toUpperCase();
-          ext = actualFormat.toLowerCase();
-        } else {
-          throw Exception('No downloadable streams found for this YouTube video.');
+
+          if (manifest.muxed.isNotEmpty) {
+            // Select muxed stream matching user's chosen resolution & global maxResolution cap
+            final muxedList = manifest.muxed.toList()
+              ..sort((a, b) => a.bitrate.bitsPerSecond.compareTo(b.bitrate.bitsPerSecond));
+            if (targetRes.contains('480') || cap480) {
+              final m480 = muxedList.where((s) => s.qualityLabel.contains('480') || s.qualityLabel.contains('360')).toList();
+              streamInfo = m480.isNotEmpty ? m480.last : muxedList.first;
+            } else if (targetRes.contains('720') || cap720) {
+              final m720 = muxedList.where((s) => s.qualityLabel.contains('720') || s.qualityLabel.contains('480')).toList();
+              streamInfo = m720.isNotEmpty ? m720.last : muxedList.last;
+            } else {
+              streamInfo = muxedList.last;
+            }
+            actualResolution = '${task.resolution} (${streamInfo.qualityLabel})';
+            actualFormat = settings.autoRemuxToMp4 ? 'MP4' : settings.videoContainer.toUpperCase();
+            ext = actualFormat.toLowerCase();
+          } else if (manifest.videoOnly.isNotEmpty) {
+            streamInfo = manifest.videoOnly.withHighestBitrate();
+            actualResolution = streamInfo.qualityLabel;
+            actualFormat = settings.autoRemuxToMp4 ? 'MP4' : settings.videoContainer.toUpperCase();
+            ext = actualFormat.toLowerCase();
+          } else {
+            throw Exception('No downloadable streams found for this YouTube video.');
+          }
         }
 
         totalBytes = streamInfo.size.totalBytes;
@@ -641,6 +709,53 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
           ),
         );
 
+        // Try Worker DLR first (supports native Reddit JSON + separate DASH audio for muxing)
+        final dlr = await RemoteRulesService.resolveViaDlr(task.url);
+        if (dlr != null && dlr.success && dlr.bestStreamUrl.isNotEmpty) {
+          realTitle = dlr.title;
+          realChannel = dlr.author;
+          realDuration = dlr.durationFormatted;
+          if (dlr.thumbnailUrl.isNotEmpty) realThumb = dlr.thumbnailUrl;
+          actualResolution = dlr.bestResolution;
+          realPlatform = 'Reddit';
+          actualFormat = 'MP4';
+
+          if (dlr.bestAudioUrl != null && dlr.bestAudioUrl!.isNotEmpty) {
+            final vClient = http.Client();
+            final aClient = http.Client();
+            job.httpClient = vClient;
+            try {
+              final vResp = await _sendConfiguredRequest(vClient, dlr.bestStreamUrl, settings, extraHeaders: dlr.headers);
+              final aResp = await _sendConfiguredRequest(aClient, dlr.bestAudioUrl!, settings, extraHeaders: dlr.headers);
+              if (vResp.statusCode < 400 && aResp.statusCode < 400) {
+                await _downloadDualStreamsAndMux(
+                  job: job,
+                  task: task,
+                  videoStream: vResp.stream,
+                  videoBytes: vResp.contentLength ?? 0,
+                  videoExt: 'mp4',
+                  audioStream: aResp.stream,
+                  audioBytes: aResp.contentLength ?? 0,
+                  audioExt: 'mp4',
+                  targetDir: targetDir,
+                  isCustom: isCustom,
+                  subFolder: subFolder,
+                  settings: settings,
+                  realTitle: realTitle,
+                  realChannel: realChannel,
+                  realThumb: realThumb,
+                  realDuration: realDuration,
+                  actualResolution: actualResolution,
+                  realPlatform: 'Reddit',
+                );
+                return;
+              }
+            } finally {
+              aClient.close();
+            }
+          }
+        }
+
         final resolved = await MetadataFetcherService.resolveRedditStream(
           task.url,
           preferredResolution: task.resolution,
@@ -684,6 +799,7 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
             client,
             resolved.streamUrl,
             settings,
+            rangeStartBytes: existingPartBytes,
             extraHeaders: {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
               'Referer': 'https://rapidsave.com/',
@@ -692,7 +808,79 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
           if (resp.statusCode >= 400) {
             throw Exception('HTTP ${resp.statusCode}');
           }
-          totalBytes = resp.contentLength ?? 0;
+          if (resp.statusCode == 206 && existingPartBytes > 0) {
+            appendMode = true;
+            resumeOffsetBytes = existingPartBytes;
+            totalBytes = existingPartBytes + (resp.contentLength ?? 0);
+          } else {
+            totalBytes = resp.contentLength ?? 0;
+          }
+          byteStream = resp.stream;
+        }
+      } else if (RemoteRulesService.isSoundCloudUrl(task.url)) {
+        _updateTask(
+          task.id,
+          (t) => t.copyWith(
+            speed: "Connecting to SoundCloud...",
+            eta: "Resolving audio stream...",
+            progress: 0.03,
+          ),
+        );
+
+        final dlr = await RemoteRulesService.resolveViaDlr(task.url);
+        if (dlr == null || !dlr.success || dlr.bestStreamUrl.isEmpty) {
+          throw Exception('Could not extract audio stream from SoundCloud.');
+        }
+
+        realTitle = dlr.title;
+        realChannel = dlr.author;
+        realDuration = dlr.durationFormatted;
+        if (dlr.thumbnailUrl.isNotEmpty) {
+          realThumb = dlr.thumbnailUrl;
+        }
+        actualResolution = dlr.bestResolution;
+        realPlatform = 'SoundCloud';
+        actualFormat = dlr.isHls ? 'M4A' : 'MP3';
+        ext = actualFormat.toLowerCase();
+
+        if (dlr.isHls) {
+          await _downloadHlsSegments(
+            job: job,
+            task: task,
+            dlr: dlr,
+            directM3u8Url: dlr.bestStreamUrl,
+            targetDir: targetDir,
+            isCustom: isCustom,
+            subFolder: subFolder,
+            settings: settings,
+            realTitle: realTitle,
+            realChannel: realChannel,
+            realThumb: realThumb,
+            realDuration: realDuration,
+            actualResolution: actualResolution,
+            realPlatform: realPlatform,
+          );
+          return;
+        } else {
+          final client = http.Client();
+          job.httpClient = client;
+          final resp = await _sendConfiguredRequest(
+            client,
+            dlr.bestStreamUrl,
+            settings,
+            rangeStartBytes: existingPartBytes,
+            extraHeaders: dlr.headers,
+          );
+          if (resp.statusCode >= 400) {
+            throw Exception('HTTP ${resp.statusCode}');
+          }
+          if (resp.statusCode == 206 && existingPartBytes > 0) {
+            appendMode = true;
+            resumeOffsetBytes = existingPartBytes;
+            totalBytes = existingPartBytes + (resp.contentLength ?? 0);
+          } else {
+            totalBytes = resp.contentLength ?? 0;
+          }
           byteStream = resp.stream;
         }
       } else {
@@ -723,7 +911,12 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
 
         final client = http.Client();
         job.httpClient = client;
-        final resp = await _sendConfiguredRequest(client, targetDownloadUrl, settings);
+        final resp = await _sendConfiguredRequest(
+          client,
+          targetDownloadUrl,
+          settings,
+          rangeStartBytes: existingPartBytes,
+        );
         if (resp.statusCode >= 400) {
           throw Exception('HTTP ${resp.statusCode}');
         }
@@ -746,16 +939,21 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
           actualFormat = 'MP4';
         }
 
-        totalBytes = resp.contentLength ?? 0;
+        if (resp.statusCode == 206 && existingPartBytes > 0) {
+          appendMode = true;
+          resumeOffsetBytes = existingPartBytes;
+          totalBytes = existingPartBytes + (resp.contentLength ?? 0);
+        } else {
+          totalBytes = resp.contentLength ?? 0;
+        }
         byteStream = resp.stream;
         realChannel = Uri.tryParse(targetDownloadUrl)?.host.replaceFirst('www.', '') ?? realChannel;
       }
 
       final safeName = _sanitizeFileName(realTitle);
       final savePath = '${targetDir.path}/${safeName}_${DateTime.now().millisecondsSinceEpoch}.$ext';
-      job.filePath = savePath;
-      final file = File(savePath);
-      final sink = file.openWrite();
+      job.filePath = partPath;
+      final sink = partFile.openWrite(mode: appendMode ? FileMode.append : FileMode.write);
       job.fileSink = sink;
 
       final totalFormatted = totalBytes > 0 ? _formatBytes(totalBytes) : task.totalBytes;
@@ -775,7 +973,8 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
         ),
       );
 
-      int receivedBytes = 0;
+      int receivedBytes = resumeOffsetBytes;
+      int sessionReceivedBytes = 0;
       final stopwatch = Stopwatch()..start();
       int lastUpdateMs = 0;
 
@@ -783,6 +982,7 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
         (chunk) {
           sink.add(chunk);
           receivedBytes += chunk.length;
+          sessionReceivedBytes += chunk.length;
 
           final nowMs = stopwatch.elapsedMilliseconds;
           if (nowMs - lastUpdateMs >= 350 || (totalBytes > 0 && receivedBytes >= totalBytes)) {
@@ -791,7 +991,7 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
                 ? (receivedBytes / totalBytes).clamp(0.01, 0.99)
                 : 0.5;
             final elapsedSec = (nowMs / 1000.0).clamp(0.1, 86400.0);
-            final bytesPerSec = receivedBytes / elapsedSec;
+            final bytesPerSec = sessionReceivedBytes / elapsedSec;
             final mbPerSec = bytesPerSec / (1024 * 1024);
             final speedStr = mbPerSec >= 0.1
                 ? '${mbPerSec.toStringAsFixed(1)} MB/s'
@@ -830,6 +1030,16 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
           job.yt?.close();
           job.httpClient?.close();
           _activeJobs.remove(task.id);
+
+          final file = File(savePath);
+          if (partFile.existsSync()) {
+            try {
+              partFile.renameSync(savePath);
+            } catch (_) {
+              partFile.copySync(savePath);
+              try { partFile.deleteSync(); } catch (_) {}
+            }
+          }
 
           final finalSize = file.existsSync() ? file.lengthSync() : receivedBytes;
           final finalSizeStr = _formatBytes(finalSize);
@@ -1458,6 +1668,196 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
       }
       final cleanMsg = errorMsg.replaceAll('Exception: ', '').trim();
       await _handleFailureOrRetry(task, settings, cleanMsg.isNotEmpty ? cleanMsg : "Stream error");
+    }
+  }
+
+  Future<void> _downloadDualStreamsAndMux({
+    required _ActiveDownloadJob job,
+    required DownloadTask task,
+    required Stream<List<int>> videoStream,
+    required int videoBytes,
+    required String videoExt,
+    required Stream<List<int>> audioStream,
+    required int audioBytes,
+    required String audioExt,
+    required Directory targetDir,
+    required bool isCustom,
+    required String subFolder,
+    required AppSettings settings,
+    required String realTitle,
+    required String realChannel,
+    required String realThumb,
+    required String realDuration,
+    required String actualResolution,
+    required String realPlatform,
+  }) async {
+    final safeName = _sanitizeFileName(realTitle);
+    final vTemp = File('${targetDir.path}/.mux_v_${task.id}.$videoExt');
+    final aTemp = File('${targetDir.path}/.mux_a_${task.id}.$audioExt');
+    final outPath = '${targetDir.path}/${safeName}_${DateTime.now().millisecondsSinceEpoch}.mp4';
+    final totalCombined = videoBytes + audioBytes;
+    final totalFormatted = totalCombined > 0 ? _formatBytes(totalCombined) : task.totalBytes;
+
+    _updateTask(
+      task.id,
+      (t) => t.copyWith(
+        title: realTitle,
+        thumbnailUrl: realThumb,
+        duration: realDuration,
+        resolution: actualResolution,
+        format: 'MP4',
+        platform: realPlatform,
+        sizeFormatted: totalFormatted,
+        totalBytes: totalFormatted,
+        status: DownloadStatus.active,
+      ),
+    );
+
+    final stopwatch = Stopwatch()..start();
+    int lastUpdateMs = 0;
+    int receivedTotal = 0;
+
+    Future<void> writeStreamToFile(Stream<List<int>> stream, File dest, double baseProg, double spanProg) async {
+      final sink = dest.openWrite();
+      job.fileSink = sink;
+      final completer = Completer<void>();
+      job.subscription = stream.listen(
+        (chunk) {
+          sink.add(chunk);
+          receivedTotal += chunk.length;
+          final nowMs = stopwatch.elapsedMilliseconds;
+          if (nowMs - lastUpdateMs >= 350) {
+            lastUpdateMs = nowMs;
+            final prog = totalCombined > 0
+                ? (receivedTotal / totalCombined * 0.90).clamp(0.02, 0.90)
+                : baseProg;
+            final elapsedSec = (nowMs / 1000.0).clamp(0.1, 86400.0);
+            final bytesPerSec = receivedTotal / elapsedSec;
+            final mbPerSec = bytesPerSec / (1024 * 1024);
+            final speedStr = mbPerSec >= 0.1
+                ? '${mbPerSec.toStringAsFixed(1)} MB/s'
+                : '${(bytesPerSec / 1024).toStringAsFixed(0)} KB/s';
+            _nativeService.updateNotificationProgress(
+              title: realTitle,
+              progress: (prog * 100).toInt(),
+              speed: speedStr,
+              eta: 'Downloading 4K...',
+            );
+            _updateTask(
+              task.id,
+              (t) => t.copyWith(
+                progress: prog,
+                downloadedBytes: _formatBytes(receivedTotal),
+                speed: speedStr,
+                eta: 'Downloading 4K...',
+              ),
+            );
+          }
+        },
+        onDone: () async {
+          await sink.flush();
+          await sink.close();
+          if (!completer.isCompleted) completer.complete();
+        },
+        onError: (e) async {
+          await sink.flush();
+          await sink.close();
+          if (!completer.isCompleted) completer.completeError(e);
+        },
+        cancelOnError: true,
+      );
+      await completer.future;
+    }
+
+    try {
+      await writeStreamToFile(videoStream, vTemp, 0.05, 0.65);
+      if (job.isCancelled) return;
+      await writeStreamToFile(audioStream, aTemp, 0.70, 0.20);
+      if (job.isCancelled) return;
+
+      _updateTask(
+        task.id,
+        (t) => t.copyWith(
+          progress: 0.94,
+          status: DownloadStatus.converting,
+          speed: 'Muxing...',
+          eta: 'Merging Video + Audio',
+        ),
+      );
+
+      final muxOk = await VideoEditorService.muxVideoAndAudio(
+        videoPath: vTemp.path,
+        audioPath: aTemp.path,
+        outputPath: outPath,
+      );
+
+      try { if (vTemp.existsSync()) vTemp.deleteSync(); } catch (_) {}
+      try { if (aTemp.existsSync()) aTemp.deleteSync(); } catch (_) {}
+
+      if (!muxOk || !File(outPath).existsSync()) {
+        throw Exception('Video + Audio muxing failed');
+      }
+
+      job.yt?.close();
+      job.httpClient?.close();
+      _activeJobs.remove(task.id);
+
+      final finalSize = File(outPath).lengthSync();
+      final finalSizeStr = _formatBytes(finalSize);
+
+      if (!isCustom) {
+        try {
+          final platformDirName = settings.organizeByPlatform
+              ? '/${_sanitizeFileName(realPlatform.replaceAll(' (Twitter)', ''))}'
+              : '';
+          final pubDir = Directory('/storage/emulated/0/Download/AllDown/$subFolder$platformDirName');
+          if (!pubDir.existsSync()) pubDir.createSync(recursive: true);
+          File(outPath).copySync('${pubDir.path}/$safeName.mp4');
+        } catch (_) {}
+      }
+
+      _updateTask(
+        task.id,
+        (t) => t.copyWith(
+          progress: 1.0,
+          status: DownloadStatus.completed,
+          downloadedBytes: finalSizeStr,
+          totalBytes: finalSizeStr,
+          sizeFormatted: finalSizeStr,
+          speed: '0.0 MB/s',
+          eta: 'Completed',
+        ),
+      );
+
+      _ref.read(mediaLibraryProvider.notifier).addItem(
+        MediaItem(
+          id: 'lib_${task.id}',
+          title: realTitle,
+          channel: realChannel,
+          duration: realDuration,
+          thumbnailUrl: realThumb,
+          localPath: outPath,
+          format: 'MP4',
+          resolution: actualResolution,
+          sizeFormatted: finalSizeStr,
+          completedDateFormatted: 'Completed Just Now',
+          isAudio: false,
+          platform: realPlatform,
+        ),
+      );
+
+      _retryCounts.remove(task.id);
+      if (settings.notifyOnComplete) {
+        _nativeService.showCompletionNotification(title: realTitle);
+      }
+      _promoteNextQueued();
+      if (activeCount == 0) {
+        _nativeService.stopForegroundService();
+      }
+    } catch (e) {
+      try { if (vTemp.existsSync()) vTemp.deleteSync(); } catch (_) {}
+      try { if (aTemp.existsSync()) aTemp.deleteSync(); } catch (_) {}
+      rethrow;
     }
   }
 

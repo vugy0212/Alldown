@@ -2,6 +2,21 @@
 
 All notable changes to **AllDown** are documented in this file.
 
+## [1.8.0] - 2026-12-27
+
+### Added & Improved
+- **4K & 1080p Video + Audio Hardware Muxing:**
+  - Seamless merging of separate adaptive `videoOnly` + `audioOnly` streams (YouTube 4K/1080p & Reddit DASH) into a single MP4 via lossless `MediaMuxer` fast-path and Jetpack Media3 `Transformer` fallback.
+- **Cloudflare Worker DLR Expansion (Reddit & SoundCloud):**
+  - Added native Reddit JSON API resolver with crosspost support and separate DASH audio probing (`DASH_AUDIO_128`/`64`).
+  - Added full SoundCloud track resolution (`api-v2.soundcloud.com/resolve`) with dynamic `client_id` extraction and KV caching.
+- **HTTP Range Pause & Resume:**
+  - Persistent `.part` download staging with `Range: bytes=...` HTTP `206 Partial Content` resume support across pauses and network reconnects.
+- **Share-to-AllDown Quick Bottom Sheet:**
+  - Instant modal quality picker (`4K 2160p`, `1080p FHD`, `720p HD`, `Audio 320k`) with live metadata preview when sharing links from other apps.
+- **Android Auto Support (`MediaBrowserServiceCompat`):**
+  - Full car infotainment media browsing (*All Audio*, *Favorites*, *Most Played*) and playback transport integration.
+
 ## [1.7.1] - 2026-11-20
 
 ### Added & Improved

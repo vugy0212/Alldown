@@ -17,6 +17,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.effect.Crop
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
@@ -474,6 +475,147 @@ object VideoEditorHelper {
             } catch (e: Exception) {
                 Log.e(TAG, "remuxTsToMp4 exception: ${e.message}", e)
                 callback(false, e.message)
+            }
+        }
+    }
+
+    /**
+     * Merges separate video-only and audio-only streams into a single MP4.
+     * Uses lossless MediaMuxer fast-path when codecs are MP4-compatible,
+     * falling back to Jetpack Media3 Transformer when transcoding is required (e.g., VP9/AV1/Opus).
+     */
+    fun muxVideoAndAudio(
+        context: Context,
+        videoPath: String,
+        audioPath: String,
+        outputPath: String,
+        callback: (Boolean, String?) -> Unit
+    ) {
+        val mainHandler = Handler(Looper.getMainLooper())
+        val videoFile = File(videoPath)
+        val audioFile = File(audioPath)
+
+        if (!videoFile.exists() || !audioFile.exists()) {
+            mainHandler.post { callback(false, "Input video or audio file does not exist") }
+            return
+        }
+
+        val outFile = File(outputPath)
+        outFile.parentFile?.mkdirs()
+        if (outFile.exists()) outFile.delete()
+
+        thread {
+            var muxer: MediaMuxer? = null
+            var videoExtractor: MediaExtractor? = null
+            var audioExtractor: MediaExtractor? = null
+            try {
+                videoExtractor = MediaExtractor().apply { setDataSource(videoPath) }
+                audioExtractor = MediaExtractor().apply { setDataSource(audioPath) }
+
+                var videoTrackIdx = -1
+                var audioTrackIdx = -1
+
+                for (i in 0 until videoExtractor.trackCount) {
+                    val mime = videoExtractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                    if (mime.startsWith("video/")) {
+                        videoTrackIdx = i
+                        break
+                    }
+                }
+                for (i in 0 until audioExtractor.trackCount) {
+                    val mime = audioExtractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                    if (mime.startsWith("audio/")) {
+                        audioTrackIdx = i
+                        break
+                    }
+                }
+
+                if (videoTrackIdx < 0 || audioTrackIdx < 0) {
+                    throw IllegalStateException("Missing video or audio track")
+                }
+
+                videoExtractor.selectTrack(videoTrackIdx)
+                audioExtractor.selectTrack(audioTrackIdx)
+
+                muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                val muxVideoTrack = muxer.addTrack(videoExtractor.getTrackFormat(videoTrackIdx))
+                val muxAudioTrack = muxer.addTrack(audioExtractor.getTrackFormat(audioTrackIdx))
+                muxer.start()
+
+                val buffer = ByteBuffer.allocate(1024 * 1024)
+                val bufferInfo = MediaCodec.BufferInfo()
+
+                while (true) {
+                    val sampleSize = videoExtractor.readSampleData(buffer, 0)
+                    if (sampleSize < 0) break
+                    bufferInfo.offset = 0
+                    bufferInfo.size = sampleSize
+                    bufferInfo.presentationTimeUs = videoExtractor.sampleTime
+                    bufferInfo.flags = videoExtractor.sampleFlags
+                    muxer.writeSampleData(muxVideoTrack, buffer, bufferInfo)
+                    videoExtractor.advance()
+                }
+
+                while (true) {
+                    val sampleSize = audioExtractor.readSampleData(buffer, 0)
+                    if (sampleSize < 0) break
+                    bufferInfo.offset = 0
+                    bufferInfo.size = sampleSize
+                    bufferInfo.presentationTimeUs = audioExtractor.sampleTime
+                    bufferInfo.flags = audioExtractor.sampleFlags
+                    muxer.writeSampleData(muxAudioTrack, buffer, bufferInfo)
+                    audioExtractor.advance()
+                }
+
+                muxer.stop()
+                MediaScannerConnection.scanFile(context, arrayOf(outputPath), arrayOf("video/mp4"), null)
+                mainHandler.post { callback(true, null) }
+            } catch (e: Exception) {
+                Log.w(TAG, "muxVideoAndAudio fast-path failed (${e.message}), falling back to Media3 Transformer")
+                try { outFile.delete() } catch (_: Exception) {}
+
+                mainHandler.post {
+                    try {
+                        val videoItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(videoFile)))
+                            .setRemoveAudio(true)
+                            .build()
+                        val audioItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(audioFile)))
+                            .setRemoveVideo(true)
+                            .build()
+
+                        val composition = Composition.Builder(
+                            listOf(
+                                EditedMediaItemSequence(listOf(videoItem)),
+                                EditedMediaItemSequence(listOf(audioItem))
+                            )
+                        ).build()
+
+                        Transformer.Builder(context)
+                            .addListener(object : Transformer.Listener {
+                                override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                                    MediaScannerConnection.scanFile(context, arrayOf(outputPath), arrayOf("video/mp4"), null)
+                                    callback(true, null)
+                                }
+
+                                override fun onError(
+                                    composition: Composition,
+                                    exportResult: ExportResult,
+                                    exportException: ExportException
+                                ) {
+                                    try { outFile.delete() } catch (_: Exception) {}
+                                    callback(false, exportException.message ?: "Transformer mux failed")
+                                }
+                            })
+                            .build()
+                            .start(composition, outputPath)
+                    } catch (te: Exception) {
+                        callback(false, te.message ?: "Transformer init failed")
+                    }
+                }
+            } finally {
+                try { videoExtractor?.release() } catch (_: Exception) {}
+                try { audioExtractor?.release() } catch (_: Exception) {}
+                try { muxer?.release() } catch (_: Exception) {}
             }
         }
     }

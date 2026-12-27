@@ -149,10 +149,17 @@ export default {
           if (resolved) return jsonResponse(resolved);
         }
 
-        // 4. Check Reddit
+        // 4. Check Reddit (native JSON with separate audio probe, fallback to rapidsave)
         const isReddit = inputUrl.includes("reddit.com") || inputUrl.includes("redd.it");
         if (isReddit) {
-          const resolved = await resolveReddit(inputUrl);
+          const resolved = (await resolveRedditEnhanced(inputUrl)) || (await resolveReddit(inputUrl));
+          if (resolved) return jsonResponse(resolved);
+        }
+
+        // 5. Check SoundCloud
+        const isSoundCloud = inputUrl.includes("soundcloud.com") || inputUrl.includes("on.soundcloud.com");
+        if (isSoundCloud) {
+          const resolved = await resolveSoundCloud(inputUrl, env);
           if (resolved) return jsonResponse(resolved);
         }
 
@@ -587,6 +594,229 @@ async function resolveReddit(postUrl: string) {
       },
     };
   } catch (err: any) {
+    return null;
+  }
+}
+
+const EDGE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+function stripQuery(url: string): string {
+  return url.split("?")[0];
+}
+
+function replaceUrlTail(url: string, tail: string): string {
+  return `${stripQuery(url).replace(/\/[^/]+$/, "")}/${tail}`;
+}
+
+function withClientId(url: string, clientId: string): string {
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}client_id=${encodeURIComponent(clientId)}`;
+}
+
+async function probeAudioUrl(candidates: string[]): Promise<string | undefined> {
+  for (const url of candidates) {
+    if (!url) continue;
+    try {
+      const res = await fetch(url, { method: "HEAD" });
+      if (res.ok) return url;
+    } catch (_) {}
+  }
+  return undefined;
+}
+
+async function resolveRedditEnhanced(inputUrl: string): Promise<any | null> {
+  try {
+    const headRes = await fetch(inputUrl, {
+      redirect: "follow",
+      headers: { "User-Agent": EDGE_UA },
+    });
+    if (!headRes.ok) return null;
+
+    const canonical = stripQuery(headRes.url).replace(/\/+$/, "");
+    if (!canonical) return null;
+
+    const jsonUrl = canonical.endsWith(".json") ? canonical : `${canonical}.json`;
+    const jsonRes = await fetch(jsonUrl, {
+      headers: { "User-Agent": EDGE_UA, "Accept": "application/json" },
+    });
+    if (!jsonRes.ok) return null;
+
+    const json: any = await jsonRes.json();
+    let post = json?.[0]?.data?.children?.[0]?.data;
+    const crosspost = post?.crosspost_parent_list?.[0];
+    if (crosspost && !post?.secure_media && crosspost?.secure_media) {
+      post = crosspost;
+    }
+
+    const redditVideo = post?.secure_media?.reddit_video;
+    const videoUrl: string | undefined = redditVideo?.fallback_url;
+    if (!videoUrl) return null;
+
+    const hlsUrl: string | undefined = redditVideo?.hls_url;
+    const duration = Number(redditVideo?.duration || post?.duration || 0);
+    const title = String(post?.title || "Reddit Video")
+      .replace(/&amp;/g, "&")
+      .replace(/&quot;/g, '"')
+      .trim();
+    const author = post?.author ? `u/${post.author}` : "Reddit User";
+    const thumbnail = String(post?.preview?.images?.[0]?.source?.url || post?.thumbnail || "")
+      .replace(/&amp;/g, "&");
+
+    const bestAudioUrl = await probeAudioUrl([
+      replaceUrlTail(videoUrl, "DASH_AUDIO_128.mp4"),
+      replaceUrlTail(videoUrl, "DASH_AUDIO_64.mp4"),
+      replaceUrlTail(videoUrl, "DASH_audio.mp4"),
+      replaceUrlTail(videoUrl, "audio"),
+    ]);
+
+    const resolution = redditVideo?.width && redditVideo?.height
+      ? `${redditVideo.width}x${redditVideo.height}`
+      : "HD MP4";
+
+    const streams: any[] = [
+      {
+        url: videoUrl,
+        audioUrl: bestAudioUrl,
+        quality: resolution,
+        format: "MP4",
+        mime: "video/mp4",
+      },
+    ];
+    if (hlsUrl) {
+      streams.push({
+        url: hlsUrl,
+        audioUrl: bestAudioUrl,
+        quality: resolution,
+        format: "HLS",
+        mime: "application/vnd.apple.mpegurl",
+      });
+    }
+
+    return {
+      success: true,
+      platform: "Reddit",
+      id: String(post?.id || canonical.split("/").pop() || "reddit_video"),
+      title,
+      author,
+      duration,
+      durationFormatted: duration > 0 ? formatDuration(duration) : "Reddit HD",
+      thumbnail: thumbnail.startsWith("http") ? thumbnail : "",
+      bestStreamUrl: videoUrl,
+      bestAudioUrl,
+      bestResolution: resolution,
+      isHls: false,
+      streams,
+      headers: { "User-Agent": EDGE_UA },
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function fetchSoundCloudClientId(): Promise<string | null> {
+  try {
+    const html = await fetch("https://soundcloud.com", {
+      headers: { "User-Agent": EDGE_UA, "Accept": "text/html" },
+    }).then((r) => r.text());
+
+    const scripts = Array.from(
+      html.matchAll(/<script[^>]+src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+)"/g)
+    ).map((m) => m[1]);
+
+    for (const src of scripts.slice(-3)) {
+      const bundle = await fetch(src, { headers: { "User-Agent": EDGE_UA } }).then((r) => r.text());
+      const match = bundle.match(/client_id:"([a-zA-Z0-9]{20,40})"/);
+      if (match) return match[1];
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function refreshSoundCloudClientId(env: Env): Promise<string | null> {
+  const clientId = await fetchSoundCloudClientId();
+  if (clientId) {
+    await env.ALLDOWN_RULES.put("sc_client_id", clientId, { expirationTtl: 86400 });
+  }
+  return clientId;
+}
+
+async function resolveSoundCloud(inputUrl: string, env: Env): Promise<any | null> {
+  try {
+    let targetUrl = inputUrl.trim();
+    if (targetUrl.includes("on.soundcloud.com")) {
+      const redir = await fetch(targetUrl, { redirect: "follow", headers: { "User-Agent": EDGE_UA } });
+      if (redir.url) targetUrl = stripQuery(redir.url);
+    }
+
+    let clientId = await env.ALLDOWN_RULES.get("sc_client_id");
+    if (!clientId || !/^[a-zA-Z0-9]{20,40}$/.test(clientId)) {
+      clientId = await refreshSoundCloudClientId(env);
+    }
+    if (!clientId) return null;
+
+    let res = await fetch(
+      `https://api-v2.soundcloud.com/resolve?url=${encodeURIComponent(targetUrl)}&client_id=${clientId}`,
+      { headers: { "User-Agent": EDGE_UA, "Accept": "application/json" } }
+    );
+
+    if (res.status === 401 || res.status === 403) {
+      const refreshed = await refreshSoundCloudClientId(env);
+      if (!refreshed) return null;
+      clientId = refreshed;
+      res = await fetch(
+        `https://api-v2.soundcloud.com/resolve?url=${encodeURIComponent(targetUrl)}&client_id=${clientId}`,
+        { headers: { "User-Agent": EDGE_UA, "Accept": "application/json" } }
+      );
+    }
+
+    if (!res.ok) return null;
+
+    const track: any = await res.json();
+    const transcodings: any[] = track?.media?.transcodings || [];
+    if (!transcodings.length) return null;
+
+    const progressive = transcodings.find((t) => t?.format?.protocol === "progressive");
+    const hls = transcodings.find((t) => t?.format?.protocol === "hls");
+    const preferred = progressive || hls || transcodings[0];
+
+    const transcodingRes = await fetch(withClientId(preferred.url, clientId), {
+      headers: { "User-Agent": EDGE_UA, "Accept": "application/json" },
+    });
+    if (!transcodingRes.ok) return null;
+
+    const payload: any = await transcodingRes.json();
+    const streamUrl: string | undefined = payload?.url;
+    if (!streamUrl) return null;
+
+    const duration = Math.round((track.duration || 0) / 1000);
+    const thumbnail = String(track.artwork_url || track.user?.avatar_url || "").replace("-large.", "-t500x500.");
+    const isHls = preferred?.format?.protocol === "hls";
+
+    const streams: any[] = [
+      {
+        url: streamUrl,
+        quality: isHls ? "HLS Audio" : "MP3 Audio",
+        format: isHls ? "HLS" : "MP3",
+        mime: isHls ? "application/vnd.apple.mpegurl" : "audio/mpeg",
+      },
+    ];
+
+    return {
+      success: true,
+      platform: "SoundCloud",
+      id: String(track?.id || "sc_track"),
+      title: String(track?.title || "SoundCloud Track").trim(),
+      author: String(track?.user?.username || "SoundCloud Artist"),
+      duration,
+      durationFormatted: formatDuration(duration),
+      thumbnail,
+      bestStreamUrl: streamUrl,
+      bestResolution: isHls ? "HLS Audio" : "MP3 Audio",
+      isHls,
+      streams,
+      headers: { "User-Agent": EDGE_UA },
+    };
+  } catch (_) {
     return null;
   }
 }

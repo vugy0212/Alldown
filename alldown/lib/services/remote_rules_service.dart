@@ -34,6 +34,7 @@ class DlrResolvedMedia {
   final String durationFormatted;
   final String thumbnailUrl;
   final String bestStreamUrl;
+  final String? bestAudioUrl;
   final String bestResolution;
   final List<DlrStreamItem> streams;
   final Map<String, String> headers;
@@ -47,6 +48,7 @@ class DlrResolvedMedia {
     required this.durationFormatted,
     required this.thumbnailUrl,
     required this.bestStreamUrl,
+    this.bestAudioUrl,
     required this.bestResolution,
     required this.streams,
     required this.headers,
@@ -73,6 +75,7 @@ class DlrResolvedMedia {
       durationFormatted: json['durationFormatted'] as String? ?? 'Stream',
       thumbnailUrl: json['thumbnail'] as String? ?? '',
       bestStreamUrl: json['bestStreamUrl'] as String? ?? '',
+      bestAudioUrl: json['bestAudioUrl'] as String?,
       bestResolution: json['bestResolution'] as String? ?? 'HD',
       streams: streamList,
       headers: headers,
@@ -190,6 +193,11 @@ class RemoteRulesService {
   /// Checks if URL belongs to Reddit
   static bool isRedditUrl(String url) {
     return RegExp(r'(reddit\.com|redd\.it)', caseSensitive: false).hasMatch(url);
+  }
+
+  /// Checks if URL belongs to SoundCloud
+  static bool isSoundCloudUrl(String url) {
+    return RegExp(r'(soundcloud\.com|on\.soundcloud\.com)', caseSensitive: false).hasMatch(url);
   }
 }
 

@@ -106,6 +106,24 @@ class VideoEditorService {
     }
   }
 
+  /// Merges separate video-only and audio-only streams into a single MP4
+  static Future<bool> muxVideoAndAudio({
+    required String videoPath,
+    required String audioPath,
+    required String outputPath,
+  }) async {
+    try {
+      final res = await _channel.invokeMethod<bool>('muxVideoAndAudio', {
+        'videoPath': videoPath,
+        'audioPath': audioPath,
+        'outputPath': outputPath,
+      });
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Registers newly saved media with Android MediaStore so it appears instantly in the Samsung Gallery
   static Future<bool> scanMediaFile({
     required String path,
