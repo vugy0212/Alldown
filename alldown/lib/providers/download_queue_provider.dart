@@ -257,11 +257,7 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
           } catch (_) {}
         }
 
-        final manifest = await yt.videos.streamsClient.getManifest(
-          ytId,
-          requireWatchPage: false,
-          ytClients: [YoutubeApiClient.androidSdkless],
-        ).timeout(const Duration(seconds: 8));
+        final manifest = await _fetchYoutubeManifestWithFallback(yt, ytId);
 
         StreamInfo streamInfo;
         final hasRateBypassAudio = manifest.audioOnly.any((s) => s.url.queryParameters['ratebypass'] == 'yes');
@@ -338,27 +334,32 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
               actualResolution = chosenVideo.qualityLabel;
               actualFormat = 'MP4';
 
-              await _downloadDualStreamsAndMux(
-                job: job,
-                task: task,
-                videoStream: yt.videos.streamsClient.get(chosenVideo),
-                videoBytes: chosenVideo.size.totalBytes,
-                videoExt: chosenVideo.container.name.toLowerCase(),
-                audioStream: yt.videos.streamsClient.get(chosenAudio),
-                audioBytes: chosenAudio.size.totalBytes,
-                audioExt: chosenAudio.container.name.toLowerCase(),
-                targetDir: targetDir,
-                isCustom: isCustom,
-                subFolder: subFolder,
-                settings: settings,
-                realTitle: realTitle,
-                realChannel: realChannel,
-                realThumb: realThumb,
-                realDuration: realDuration,
-                actualResolution: actualResolution,
-                realPlatform: 'YouTube',
-              );
-              return;
+              try {
+                await _downloadDualStreamsAndMux(
+                  job: job,
+                  task: task,
+                  videoStream: yt.videos.streamsClient.get(chosenVideo),
+                  videoBytes: chosenVideo.size.totalBytes,
+                  videoExt: chosenVideo.container.name.toLowerCase(),
+                  audioStream: yt.videos.streamsClient.get(chosenAudio),
+                  audioBytes: chosenAudio.size.totalBytes,
+                  audioExt: chosenAudio.container.name.toLowerCase(),
+                  targetDir: targetDir,
+                  isCustom: isCustom,
+                  subFolder: subFolder,
+                  settings: settings,
+                  realTitle: realTitle,
+                  realChannel: realChannel,
+                  realThumb: realThumb,
+                  realDuration: realDuration,
+                  actualResolution: actualResolution,
+                  realPlatform: 'YouTube',
+                );
+                return;
+              } catch (dualErr) {
+                if (job.isCancelled || manifest.muxed.isEmpty) rethrow;
+                // Fallback to muxed stream if adaptive stream returned 403 or mux failed
+              }
             }
           }
 
@@ -1673,6 +1674,41 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
       final cleanMsg = errorMsg.replaceAll('Exception: ', '').trim();
       await _handleFailureOrRetry(task, settings, cleanMsg.isNotEmpty ? cleanMsg : "Stream error");
     }
+  }
+
+  Future<StreamManifest> _fetchYoutubeManifestWithFallback(YoutubeExplode yt, String ytId) async {
+    final clientSets = <List<YoutubeApiClient>>[
+      [YoutubeApiClient.androidSdkless, YoutubeApiClient.ios],
+      [YoutubeApiClient.tv, YoutubeApiClient.safari],
+      [YoutubeApiClient.mweb, YoutubeApiClient.android],
+    ];
+
+    Object? lastError;
+    for (final clients in clientSets) {
+      try {
+        final manifest = await yt.videos.streamsClient
+            .getManifest(ytId, requireWatchPage: false, ytClients: clients)
+            .timeout(const Duration(seconds: 10));
+        if (manifest.streams.isNotEmpty) {
+          return manifest;
+        }
+      } catch (e) {
+        lastError = e;
+      }
+    }
+
+    try {
+      final manifest = await yt.videos.streamsClient
+          .getManifest(ytId, requireWatchPage: true)
+          .timeout(const Duration(seconds: 12));
+      if (manifest.streams.isNotEmpty) {
+        return manifest;
+      }
+    } catch (e) {
+      lastError = e;
+    }
+
+    throw Exception('YouTube manifest failed: ${lastError ?? "No streams available"}');
   }
 
   Future<void> _downloadDualStreamsAndMux({
