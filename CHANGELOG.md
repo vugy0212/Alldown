@@ -2,6 +2,13 @@
 
 All notable changes to **AllDown** are documented in this file.
 
+## [1.8.1] - 2026-12-29
+
+### Fixed
+- **YouTube Multi-Client Fallback & Adaptive Stream Reliability:**
+  - Added multi-client YouTube manifest fallback (`androidSdkless` + `ios` -> `tv` + `safari` -> `mweb` + `android` -> `requireWatchPage: true`) to prevent download failures when a single client is throttled or empty.
+  - Added automatic fallback to the best available `muxed` stream if `4K`/`1080p` adaptive `videoOnly`/`audioOnly` downloading or muxing encounters a stream error.
+
 ## [1.8.0] - 2026-12-27
 
 ### Added & Improved
