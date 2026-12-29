@@ -2,6 +2,12 @@
 
 All notable changes to **AllDown** are documented in this file.
 
+## [1.8.3] - 2026-12-29
+
+### Performance
+- **4x Parallel HTTP Range Chunked Downloader (YouTube Speed Boost):**
+  - Replaced throttled single-stream HTTP GET (~0.1 MB/s) on YouTube adaptive streams with a 4-worker parallel `1 MB` `Range: bytes=...` chunk downloader writing directly via `RandomAccessFile`, unlocking full connection speed (15–35+ MB/s).
+
 ## [1.8.2] - 2026-12-29
 
 ### Fixed

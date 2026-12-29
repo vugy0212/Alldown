@@ -479,13 +479,204 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
               ..sort((a, b) => (a['bitrate'] as int).compareTo(b['bitrate'] as int));
             final chosenAudio = mp4Audios.isNotEmpty ? mp4Audios.last : audioList.last;
 
+            final vHeaders = {
+              'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15',
+            };
+            final vUrl = chosenVideo['url'] as String;
+            final aUrl = chosenAudio['url'] as String;
+            int vTotal = chosenVideo['contentLength'] as int? ?? 0;
+            int aTotal = chosenAudio['contentLength'] as int? ?? 0;
+
+            final probeClient = http.Client();
+            try {
+              if (vTotal <= 0) {
+                final vh = await probeClient.head(Uri.parse(vUrl), headers: vHeaders).timeout(const Duration(seconds: 6));
+                vTotal = int.tryParse(vh.headers['content-length'] ?? '') ?? 0;
+              }
+              if (aTotal <= 0) {
+                final ah = await probeClient.head(Uri.parse(aUrl), headers: vHeaders).timeout(const Duration(seconds: 6));
+                aTotal = int.tryParse(ah.headers['content-length'] ?? '') ?? 0;
+              }
+            } catch (_) {
+            } finally {
+              probeClient.close();
+            }
+
+            if (vTotal > 0 && aTotal > 0) {
+              final safeName = _sanitizeFileName(realTitle);
+              final vMime = (chosenVideo['mime'] as String).toLowerCase();
+              final aMime = (chosenAudio['mime'] as String).toLowerCase();
+              final vExt = vMime.contains('webm') ? 'webm' : 'mp4';
+              final aExt = aMime.contains('webm') ? 'webm' : 'm4a';
+              final vTemp = File('${targetDir.path}/.mux_v_${task.id}.$vExt');
+              final aTemp = File('${targetDir.path}/.mux_a_${task.id}.$aExt');
+              final outPath = '${targetDir.path}/${safeName}_${DateTime.now().millisecondsSinceEpoch}.mp4';
+              final combinedTotal = vTotal + aTotal;
+              final totalFormatted = _formatBytes(combinedTotal);
+              final resLabel = chosenVideo['quality'] as String? ?? '${chosenVideo['height']}p';
+
+              _updateTask(
+                task.id,
+                (t) => t.copyWith(
+                  title: realTitle,
+                  thumbnailUrl: realThumb,
+                  duration: realDuration,
+                  resolution: resLabel,
+                  format: 'MP4',
+                  platform: 'YouTube',
+                  sizeFormatted: totalFormatted,
+                  totalBytes: totalFormatted,
+                  status: DownloadStatus.active,
+                ),
+              );
+
+              int receivedCombined = 0;
+              final sw = Stopwatch()..start();
+              int lastUiMs = 0;
+
+              void onChunkProgress(int deltaBytes) {
+                receivedCombined += deltaBytes;
+                final nowMs = sw.elapsedMilliseconds;
+                if (nowMs - lastUiMs >= 300 || receivedCombined >= combinedTotal) {
+                  lastUiMs = nowMs;
+                  final prog = (receivedCombined / combinedTotal * 0.90).clamp(0.02, 0.90);
+                  final elapsedSec = (nowMs / 1000.0).clamp(0.1, 86400.0);
+                  final bytesPerSec = receivedCombined / elapsedSec;
+                  final mbPerSec = bytesPerSec / (1024 * 1024);
+                  final speedStr = mbPerSec >= 0.1
+                      ? '${mbPerSec.toStringAsFixed(1)} MB/s'
+                      : '${(bytesPerSec / 1024).toStringAsFixed(0)} KB/s';
+                  String etaStr = 'Downloading...';
+                  if (bytesPerSec > 0) {
+                    final remSec = ((combinedTotal - receivedCombined) / bytesPerSec).round().clamp(0, 3599);
+                    etaStr = '${(remSec ~/ 60).toString().padLeft(2, '0')}:${(remSec % 60).toString().padLeft(2, '0')} remaining';
+                  }
+                  _nativeService.updateNotificationProgress(
+                    title: realTitle,
+                    progress: (prog * 100).toInt(),
+                    speed: speedStr,
+                    eta: etaStr,
+                  );
+                  _updateTask(
+                    task.id,
+                    (t) => t.copyWith(
+                      progress: prog,
+                      downloadedBytes: _formatBytes(receivedCombined),
+                      totalBytes: totalFormatted,
+                      speed: speedStr,
+                      eta: etaStr,
+                    ),
+                  );
+                }
+              }
+
+              try {
+                await _downloadChunkedUrlToFile(
+                  url: vUrl,
+                  totalBytes: vTotal,
+                  dest: vTemp,
+                  headers: vHeaders,
+                  job: job,
+                  onDeltaBytes: onChunkProgress,
+                );
+                if (job.isCancelled) return;
+                await _downloadChunkedUrlToFile(
+                  url: aUrl,
+                  totalBytes: aTotal,
+                  dest: aTemp,
+                  headers: vHeaders,
+                  job: job,
+                  onDeltaBytes: onChunkProgress,
+                );
+                if (job.isCancelled) return;
+
+                _updateTask(
+                  task.id,
+                  (t) => t.copyWith(
+                    progress: 0.94,
+                    status: DownloadStatus.converting,
+                    speed: 'Muxing...',
+                    eta: 'Merging Video + Audio',
+                  ),
+                );
+
+                final muxOk = await VideoEditorService.muxVideoAndAudio(
+                  videoPath: vTemp.path,
+                  audioPath: aTemp.path,
+                  outputPath: outPath,
+                );
+                try { if (vTemp.existsSync()) vTemp.deleteSync(); } catch (_) {}
+                try { if (aTemp.existsSync()) aTemp.deleteSync(); } catch (_) {}
+
+                if (!muxOk || !File(outPath).existsSync()) {
+                  throw Exception('Video + Audio muxing failed');
+                }
+
+                job.yt?.close();
+                job.httpClient?.close();
+                _activeJobs.remove(task.id);
+
+                final finalSize = File(outPath).lengthSync();
+                final finalSizeStr = _formatBytes(finalSize);
+                if (!isCustom && Platform.isAndroid) {
+                  try {
+                    final platformDirName = settings.organizeByPlatform ? '/YouTube' : '';
+                    final pubDir = Directory('/storage/emulated/0/Download/AllDown/$subFolder$platformDirName');
+                    if (!pubDir.existsSync()) pubDir.createSync(recursive: true);
+                    File(outPath).copySync('${pubDir.path}/$safeName.mp4');
+                  } catch (_) {}
+                }
+
+                _updateTask(
+                  task.id,
+                  (t) => t.copyWith(
+                    progress: 1.0,
+                    status: DownloadStatus.completed,
+                    downloadedBytes: finalSizeStr,
+                    totalBytes: finalSizeStr,
+                    sizeFormatted: finalSizeStr,
+                    speed: '0.0 MB/s',
+                    eta: 'Completed',
+                  ),
+                );
+
+                _ref.read(mediaLibraryProvider.notifier).addItem(
+                  MediaItem(
+                    id: 'lib_${task.id}',
+                    title: realTitle,
+                    channel: realChannel,
+                    duration: realDuration,
+                    thumbnailUrl: realThumb,
+                    localPath: outPath,
+                    format: 'MP4',
+                    resolution: resLabel,
+                    sizeFormatted: finalSizeStr,
+                    completedDateFormatted: 'Completed Just Now',
+                    isAudio: false,
+                    platform: 'YouTube',
+                  ),
+                );
+
+                _retryCounts.remove(task.id);
+                if (settings.notifyOnComplete) {
+                  _nativeService.showCompletionNotification(title: realTitle);
+                }
+                _promoteNextQueued();
+                if (activeCount == 0) _nativeService.stopForegroundService();
+                return;
+              } catch (e) {
+                try { if (vTemp.existsSync()) vTemp.deleteSync(); } catch (_) {}
+                try { if (aTemp.existsSync()) aTemp.deleteSync(); } catch (_) {}
+                rethrow;
+              }
+            }
+
             final vClient = http.Client();
             final aClient = http.Client();
             job.httpClient = vClient;
             try {
-              final vHeaders = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15'};
-              final vResp = await _sendConfiguredRequest(vClient, chosenVideo['url'] as String, settings, extraHeaders: vHeaders);
-              final aResp = await _sendConfiguredRequest(aClient, chosenAudio['url'] as String, settings, extraHeaders: vHeaders);
+              final vResp = await _sendConfiguredRequest(vClient, vUrl, settings, extraHeaders: vHeaders);
+              final aResp = await _sendConfiguredRequest(aClient, aUrl, settings, extraHeaders: vHeaders);
 
               if (vResp.statusCode < 400 && aResp.statusCode < 400) {
                 final vMime = (chosenVideo['mime'] as String).toLowerCase();
@@ -494,10 +685,10 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
                   job: job,
                   task: task,
                   videoStream: vResp.stream,
-                  videoBytes: vResp.contentLength ?? (chosenVideo['contentLength'] as int? ?? 0),
+                  videoBytes: vResp.contentLength ?? vTotal,
                   videoExt: vMime.contains('webm') ? 'webm' : 'mp4',
                   audioStream: aResp.stream,
-                  audioBytes: aResp.contentLength ?? (chosenAudio['contentLength'] as int? ?? 0),
+                  audioBytes: aResp.contentLength ?? aTotal,
                   audioExt: aMime.contains('webm') ? 'webm' : 'm4a',
                   targetDir: targetDir,
                   isCustom: isCustom,
@@ -1934,6 +2125,75 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
       }
       final cleanMsg = errorMsg.replaceAll('Exception: ', '').trim();
       await _handleFailureOrRetry(task, settings, cleanMsg.isNotEmpty ? cleanMsg : "Stream error");
+    }
+  }
+
+  /// Downloads a large media stream using parallel HTTP Range chunks (bypasses YouTube single-stream throttling)
+  Future<void> _downloadChunkedUrlToFile({
+    required String url,
+    required int totalBytes,
+    required File dest,
+    required Map<String, String> headers,
+    required _ActiveDownloadJob job,
+    required void Function(int deltaBytes) onDeltaBytes,
+    int chunkSize = 1024 * 1024, // 1 MB chunks
+    int concurrency = 4,
+  }) async {
+    if (!dest.parent.existsSync()) {
+      dest.parent.createSync(recursive: true);
+    }
+    final raf = dest.openSync(mode: FileMode.write);
+    final client = http.Client();
+    job.httpClient = client;
+
+    try {
+      final chunks = <(int, int)>[];
+      for (int start = 0; start < totalBytes; start += chunkSize) {
+        final end = (start + chunkSize - 1).clamp(start, totalBytes - 1);
+        chunks.add((start, end));
+      }
+
+      int nextIndex = 0;
+      Future<void> worker() async {
+        while (!job.isCancelled) {
+          final idx = nextIndex++;
+          if (idx >= chunks.length) break;
+          final (start, end) = chunks[idx];
+
+          int attempts = 0;
+          while (true) {
+            if (job.isCancelled) return;
+            try {
+              final resp = await client.get(
+                Uri.parse(url),
+                headers: {
+                  ...headers,
+                  'Range': 'bytes=$start-$end',
+                },
+              ).timeout(const Duration(seconds: 15));
+
+              if (resp.statusCode >= 400) {
+                throw Exception('Chunk HTTP ${resp.statusCode}');
+              }
+              final bytes = resp.bodyBytes;
+              raf.setPositionSync(start);
+              raf.writeFromSync(bytes);
+              onDeltaBytes(bytes.length);
+              break;
+            } catch (e) {
+              attempts++;
+              if (attempts >= 3 || job.isCancelled) rethrow;
+              await Future.delayed(Duration(milliseconds: 250 * attempts));
+            }
+          }
+        }
+      }
+
+      await Future.wait(List.generate(concurrency.clamp(1, chunks.length), (_) => worker()));
+    } finally {
+      try { raf.flushSync(); } catch (_) {}
+      try { raf.closeSync(); } catch (_) {}
+      client.close();
     }
   }
 
