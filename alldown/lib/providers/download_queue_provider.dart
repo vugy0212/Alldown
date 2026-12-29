@@ -257,6 +257,267 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
           } catch (_) {}
         }
 
+        // Primary: VISIONOS InnerTube + visitorData resolver (bypasses PO-token / 403 on Android/IOS clients)
+        final visionData = await _resolveYouTubeVisionOs(ytId);
+        if (visionData != null) {
+          if ((visionData['title'] as String?)?.isNotEmpty == true &&
+              (realTitle.startsWith('YouTube Video') || realTitle == 'Media Download')) {
+            realTitle = visionData['title'] as String;
+          }
+          if ((visionData['author'] as String?)?.isNotEmpty == true) {
+            realChannel = visionData['author'] as String;
+          }
+          final durSec = visionData['duration'] as int? ?? 0;
+          if (durSec > 0) {
+            realDuration = MetadataFetcherService.formatDuration(Duration(seconds: durSec));
+          }
+          realThumb = 'https://i.ytimg.com/vi/$ytId/hqdefault.jpg';
+          realPlatform = 'YouTube';
+
+          final audioList = visionData['audios'] as List<Map<String, dynamic>>;
+          final videoList = visionData['videos'] as List<Map<String, dynamic>>;
+
+          if (task.isAudio && audioList.isNotEmpty) {
+            final preferWebm = settings.audioCodec == AudioCodec.opus;
+            final filtered = audioList.where((a) {
+              final mime = (a['mime'] as String).toLowerCase();
+              return preferWebm ? mime.contains('webm') : mime.contains('mp4');
+            }).toList();
+            final candidates = filtered.isNotEmpty ? filtered : audioList;
+            candidates.sort((a, b) => (a['bitrate'] as int).compareTo(b['bitrate'] as int));
+
+            final reqRes = task.resolution.toLowerCase();
+            Map<String, dynamic> chosen;
+            if (reqRes.contains('128') && candidates.isNotEmpty) {
+              chosen = candidates.first;
+            } else if (reqRes.contains('192') && candidates.length > 1) {
+              chosen = candidates[candidates.length ~/ 2];
+            } else {
+              chosen = candidates.last;
+            }
+
+            final kbps = ((chosen['bitrate'] as int) / 1000).round();
+            actualResolution = '${kbps > 0 ? kbps : 128} kbps';
+            actualFormat = (chosen['mime'] as String).contains('webm') ? 'OPUS' : 'M4A';
+            ext = actualFormat.toLowerCase();
+
+            final client = http.Client();
+            job.httpClient = client;
+            final resp = await _sendConfiguredRequest(
+              client,
+              chosen['url'] as String,
+              settings,
+              rangeStartBytes: existingPartBytes,
+              extraHeaders: {
+                'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15',
+              },
+            );
+            if (resp.statusCode < 400) {
+              if (resp.statusCode == 206 && existingPartBytes > 0) {
+                appendMode = true;
+                resumeOffsetBytes = existingPartBytes;
+                totalBytes = existingPartBytes + (resp.contentLength ?? 0);
+              } else {
+                totalBytes = resp.contentLength ?? (chosen['contentLength'] as int? ?? 0);
+              }
+              byteStream = resp.stream;
+              // Skip YoutubeExplode manifest
+              final safeName = _sanitizeFileName(realTitle);
+              final savePath = '${targetDir.path}/${safeName}_${DateTime.now().millisecondsSinceEpoch}.$ext';
+              job.filePath = partPath;
+              final sink = partFile.openWrite(mode: appendMode ? FileMode.append : FileMode.write);
+              job.fileSink = sink;
+              final totalFormatted = totalBytes > 0 ? _formatBytes(totalBytes) : task.totalBytes;
+
+              _updateTask(
+                task.id,
+                (t) => t.copyWith(
+                  title: realTitle,
+                  thumbnailUrl: realThumb,
+                  duration: realDuration,
+                  resolution: actualResolution,
+                  format: actualFormat,
+                  platform: realPlatform,
+                  sizeFormatted: totalFormatted,
+                  totalBytes: totalFormatted,
+                  status: DownloadStatus.active,
+                ),
+              );
+
+              int receivedBytes = resumeOffsetBytes;
+              int sessionReceivedBytes = 0;
+              final stopwatch = Stopwatch()..start();
+              int lastUpdateMs = 0;
+              final doneCompleter = Completer<void>();
+
+              job.subscription = byteStream.listen(
+                (chunk) {
+                  sink.add(chunk);
+                  receivedBytes += chunk.length;
+                  sessionReceivedBytes += chunk.length;
+                  final nowMs = stopwatch.elapsedMilliseconds;
+                  if (nowMs - lastUpdateMs >= 350 || (totalBytes > 0 && receivedBytes >= totalBytes)) {
+                    lastUpdateMs = nowMs;
+                    final prog = totalBytes > 0 ? (receivedBytes / totalBytes).clamp(0.01, 0.99) : 0.5;
+                    final elapsedSec = (nowMs / 1000.0).clamp(0.1, 86400.0);
+                    final bytesPerSec = sessionReceivedBytes / elapsedSec;
+                    final mbPerSec = bytesPerSec / (1024 * 1024);
+                    final speedStr = mbPerSec >= 0.1
+                        ? '${mbPerSec.toStringAsFixed(1)} MB/s'
+                        : '${(bytesPerSec / 1024).toStringAsFixed(0)} KB/s';
+                    String etaStr = 'Downloading...';
+                    if (totalBytes > 0 && bytesPerSec > 0) {
+                      final remSec = ((totalBytes - receivedBytes) / bytesPerSec).round().clamp(0, 3599);
+                      etaStr = '${(remSec ~/ 60).toString().padLeft(2, '0')}:${(remSec % 60).toString().padLeft(2, '0')} remaining';
+                    }
+                    _nativeService.updateNotificationProgress(
+                      title: realTitle,
+                      progress: (prog * 100).toInt(),
+                      speed: speedStr,
+                      eta: etaStr,
+                    );
+                    _updateTask(
+                      task.id,
+                      (t) => t.copyWith(
+                        progress: prog,
+                        downloadedBytes: _formatBytes(receivedBytes),
+                        totalBytes: totalFormatted,
+                        speed: speedStr,
+                        eta: etaStr,
+                      ),
+                    );
+                  }
+                },
+                onDone: () async {
+                  await sink.flush();
+                  await sink.close();
+                  job.yt?.close();
+                  job.httpClient?.close();
+                  _activeJobs.remove(task.id);
+                  final file = File(savePath);
+                  if (partFile.existsSync()) {
+                    try { partFile.renameSync(savePath); } catch (_) { partFile.copySync(savePath); try { partFile.deleteSync(); } catch (_) {} }
+                  }
+                  final finalSize = file.existsSync() ? file.lengthSync() : receivedBytes;
+                  final finalSizeStr = _formatBytes(finalSize);
+                  if (!isCustom && Platform.isAndroid) {
+                    try {
+                      final platformDirName = settings.organizeByPlatform ? '/YouTube' : '';
+                      final pubDir = Directory('/storage/emulated/0/Download/AllDown/$subFolder$platformDirName');
+                      if (!pubDir.existsSync()) pubDir.createSync(recursive: true);
+                      file.copySync('${pubDir.path}/$safeName.$ext');
+                    } catch (_) {}
+                  }
+                  _updateTask(
+                    task.id,
+                    (t) => t.copyWith(
+                      progress: 1.0,
+                      status: DownloadStatus.completed,
+                      downloadedBytes: finalSizeStr,
+                      totalBytes: finalSizeStr,
+                      sizeFormatted: finalSizeStr,
+                      speed: '0.0 MB/s',
+                      eta: 'Completed',
+                    ),
+                  );
+                  _ref.read(mediaLibraryProvider.notifier).addItem(
+                    MediaItem(
+                      id: 'lib_${task.id}',
+                      title: realTitle,
+                      channel: realChannel,
+                      duration: realDuration,
+                      thumbnailUrl: realThumb,
+                      localPath: savePath,
+                      format: actualFormat,
+                      resolution: actualResolution,
+                      sizeFormatted: finalSizeStr,
+                      completedDateFormatted: 'Completed Just Now',
+                      isAudio: true,
+                      platform: 'YouTube',
+                    ),
+                  );
+                  _retryCounts.remove(task.id);
+                  if (settings.notifyOnComplete) {
+                    _nativeService.showCompletionNotification(title: realTitle);
+                  }
+                  _promoteNextQueued();
+                  if (activeCount == 0) _nativeService.stopForegroundService();
+                  if (!doneCompleter.isCompleted) doneCompleter.complete();
+                },
+                onError: (e) async {
+                  if (!doneCompleter.isCompleted) doneCompleter.completeError(e);
+                },
+                cancelOnError: true,
+              );
+              await doneCompleter.future;
+              return;
+            }
+          } else if (!task.isAudio && videoList.isNotEmpty && audioList.isNotEmpty) {
+            final targetRes = task.resolution.toLowerCase();
+            int maxHeight = 2160;
+            if (settings.maxResolution == MaxResolution.res480p || targetRes.contains('480')) {
+              maxHeight = 480;
+            } else if (settings.maxResolution == MaxResolution.res720p || targetRes.contains('720')) {
+              maxHeight = 720;
+            } else if (targetRes.contains('1080')) {
+              maxHeight = 1080;
+            }
+
+            final eligible = videoList.where((v) => (v['height'] as int) <= maxHeight).toList();
+            final pool = eligible.isNotEmpty ? eligible : videoList;
+            pool.sort((a, b) {
+              final hCmp = (a['height'] as int).compareTo(b['height'] as int);
+              if (hCmp != 0) return hCmp;
+              final aMp4 = (a['mime'] as String).contains('mp4') ? 1 : 0;
+              final bMp4 = (b['mime'] as String).contains('mp4') ? 1 : 0;
+              if (aMp4 != bMp4) return aMp4.compareTo(bMp4);
+              return (a['bitrate'] as int).compareTo(b['bitrate'] as int);
+            });
+            final chosenVideo = pool.last;
+
+            final mp4Audios = audioList.where((a) => (a['mime'] as String).contains('mp4')).toList()
+              ..sort((a, b) => (a['bitrate'] as int).compareTo(b['bitrate'] as int));
+            final chosenAudio = mp4Audios.isNotEmpty ? mp4Audios.last : audioList.last;
+
+            final vClient = http.Client();
+            final aClient = http.Client();
+            job.httpClient = vClient;
+            try {
+              final vHeaders = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15'};
+              final vResp = await _sendConfiguredRequest(vClient, chosenVideo['url'] as String, settings, extraHeaders: vHeaders);
+              final aResp = await _sendConfiguredRequest(aClient, chosenAudio['url'] as String, settings, extraHeaders: vHeaders);
+
+              if (vResp.statusCode < 400 && aResp.statusCode < 400) {
+                final vMime = (chosenVideo['mime'] as String).toLowerCase();
+                final aMime = (chosenAudio['mime'] as String).toLowerCase();
+                await _downloadDualStreamsAndMux(
+                  job: job,
+                  task: task,
+                  videoStream: vResp.stream,
+                  videoBytes: vResp.contentLength ?? (chosenVideo['contentLength'] as int? ?? 0),
+                  videoExt: vMime.contains('webm') ? 'webm' : 'mp4',
+                  audioStream: aResp.stream,
+                  audioBytes: aResp.contentLength ?? (chosenAudio['contentLength'] as int? ?? 0),
+                  audioExt: aMime.contains('webm') ? 'webm' : 'm4a',
+                  targetDir: targetDir,
+                  isCustom: isCustom,
+                  subFolder: subFolder,
+                  settings: settings,
+                  realTitle: realTitle,
+                  realChannel: realChannel,
+                  realThumb: realThumb,
+                  realDuration: realDuration,
+                  actualResolution: chosenVideo['quality'] as String? ?? '${chosenVideo['height']}p',
+                  realPlatform: 'YouTube',
+                );
+                return;
+              }
+            } finally {
+              aClient.close();
+            }
+          }
+        }
+
         final manifest = await _fetchYoutubeManifestWithFallback(yt, ytId);
 
         StreamInfo streamInfo;
@@ -1673,6 +1934,99 @@ class DownloadQueueNotifier extends StateNotifier<List<DownloadTask>> {
       }
       final cleanMsg = errorMsg.replaceAll('Exception: ', '').trim();
       await _handleFailureOrRetry(task, settings, cleanMsg.isNotEmpty ? cleanMsg : "Stream error");
+    }
+  }
+
+  Future<Map<String, dynamic>?> _resolveYouTubeVisionOs(String ytId) async {
+    try {
+      final wp = await http.get(
+        Uri.parse('https://www.youtube.com/watch?v=$ytId'),
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+      ).timeout(const Duration(seconds: 8));
+      if (wp.statusCode >= 400) return null;
+
+      final visitorData = RegExp(r'"visitorData"\s*:\s*"([^"]+)"').firstMatch(wp.body)?.group(1) ?? '';
+      final apiKey = RegExp(r'"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"').firstMatch(wp.body)?.group(1) ?? '';
+      if (apiKey.isEmpty) return null;
+
+      final res = await http.post(
+        Uri.parse('https://www.youtube.com/youtubei/v1/player?key=$apiKey&prettyPrint=false'),
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15',
+          if (visitorData.isNotEmpty) 'X-Goog-Visitor-Id': visitorData,
+        },
+        body: jsonEncode({
+          'videoId': ytId,
+          'context': {
+            'client': {
+              'clientName': 'VISIONOS',
+              'clientVersion': '0.1',
+              'deviceMake': 'Apple',
+              'deviceModel': 'RealityDevice14,1',
+              'osName': 'visionOS',
+              'osVersion': '1.3.21O771',
+              'visitorData': visitorData,
+              'hl': 'en',
+              'gl': 'US',
+            },
+          },
+        }),
+      ).timeout(const Duration(seconds: 10));
+
+      if (res.statusCode >= 400) return null;
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      if (data['playabilityStatus']?['status'] != 'OK') return null;
+
+      final sd = data['streamingData'] as Map<String, dynamic>?;
+      if (sd == null) return null;
+      final adaptive = (sd['adaptiveFormats'] as List?) ?? [];
+      final formats = (sd['formats'] as List?) ?? [];
+
+      final videos = <Map<String, dynamic>>[];
+      final audios = <Map<String, dynamic>>[];
+
+      for (final f in [...adaptive, ...formats]) {
+        final url = f['url'] as String?;
+        if (url == null || url.isEmpty) continue;
+        final mime = (f['mimeType'] as String? ?? '');
+        final bitrate = (f['bitrate'] as num?)?.toInt() ?? 0;
+        final contentLength = int.tryParse(f['contentLength']?.toString() ?? '') ?? 0;
+
+        if (mime.startsWith('video/')) {
+          final height = (f['height'] as num?)?.toInt() ?? 0;
+          if (height <= 0) continue;
+          videos.add({
+            'url': url,
+            'mime': mime,
+            'height': height,
+            'bitrate': bitrate,
+            'contentLength': contentLength,
+            'quality': f['qualityLabel'] as String? ?? '${height}p',
+          });
+        } else if (mime.startsWith('audio/')) {
+          audios.add({
+            'url': url,
+            'mime': mime,
+            'bitrate': bitrate,
+            'contentLength': contentLength,
+          });
+        }
+      }
+
+      if (videos.isEmpty && audios.isEmpty) return null;
+      final details = data['videoDetails'] as Map<String, dynamic>?;
+      return {
+        'title': details?['title'] as String? ?? '',
+        'author': details?['author'] as String? ?? '',
+        'duration': int.tryParse(details?['lengthSeconds']?.toString() ?? '') ?? 0,
+        'videos': videos,
+        'audios': audios,
+      };
+    } catch (_) {
+      return null;
     }
   }
 

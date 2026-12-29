@@ -2,6 +2,12 @@
 
 All notable changes to **AllDown** are documented in this file.
 
+## [1.8.2] - 2026-12-29
+
+### Fixed
+- **YouTube VISIONOS + `visitorData` Stream Resolver:**
+  - Added direct YouTube InnerTube `VISIONOS` resolver with live `visitorData` & `INNERTUBE_API_KEY` extraction from watch pages, bypassing HTTP `403` / PO-token blocks on legacy `ANDROID`/`IOS` clients and restoring 4K/1080p/720p video + audio muxing and high-speed M4A/Opus audio downloads.
+
 ## [1.8.1] - 2026-12-29
 
 ### Fixed
