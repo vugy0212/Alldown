@@ -117,17 +117,39 @@ class DesktopFfmpegService {
   }) async {
     await _ensureDir(outputPath);
     final filter = _cropFilter(cropRatio);
+    if (filter.isEmpty) {
+      return trimVideo(
+        inputPath: inputPath,
+        outputPath: outputPath,
+        startMs: startMs,
+        endMs: endMs,
+      );
+    }
+
     final args = <String>[
       '-y',
       '-ss', _seconds(startMs),
       '-to', _seconds(endMs),
       '-i', inputPath,
-      if (filter.isNotEmpty) ...['-vf', filter],
+      '-vf', filter,
       '-c:v', 'libx264',
-      '-c:a', 'aac',
+      '-preset', 'veryfast',
+      '-c:a', 'copy',
       outputPath,
     ];
-    return await _run(args);
+    if (await _run(args)) return true;
+
+    return await _run([
+      '-y',
+      '-ss', _seconds(startMs),
+      '-to', _seconds(endMs),
+      '-i', inputPath,
+      '-vf', filter,
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-c:a', 'aac',
+      outputPath,
+    ]);
   }
 
   static Future<bool> createGif({
